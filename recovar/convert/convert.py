@@ -26,91 +26,149 @@
 # *
 # **************************************************************************
 
+import os
+
 import numpy as np
-import pickle as pkl
-import os.path
-
-from pwem.objects import (SetOfParticles, Particle, SetOfParticlesFlex, ParticleFlex, 
-                          Transform, CTFModel, Acquisition)
-from pwem.emlib.image import ImageHandler
 from emtable import Table
-from recovar import Plugin
 
-def writeMetadata(inputParticles: SetOfParticles, 
-                  poseFilename: str, 
-                  ctfFilename: str, 
-                  imagesFilename: str ):
+from pyworkflow.utils.path import makePath
+from pwem.convert.transformations import (euler_from_matrix,
+                                          translation_from_matrix)
+from pwem.emlib.image import ImageHandler
+from pwem.objects import (SetOfParticles, Particle, SetOfParticlesFlex,
+                          ParticleFlex, Transform, CTFModel, Acquisition)
 
-    rotations = np.empty((len(inputParticles), 3, 3))
-    shifts = np.empty((len(inputParticles), 2))
-    ctfParams = np.empty((len(inputParticles), 9))
-    images : Table = Table(columns=['rlnImageName'])
+from recovar.constants import RECOVAR
+
+MRC_STACK_EXTENSIONS = ('.mrc', '.mrcs')
+RANDOM_SUBSET_ATTRIBUTE = '_rlnRandomSubset'
+
+
+def convertStacks(inputParticles: SetOfParticles, outputDir: str) -> dict:
+    """ Recovar only reads MRC stacks. Returns a dictionary mapping each stack
+    of the input particles to the absolute path recovar has to read, converting
+    to outputDir those which are not stored as MRC. """
     ih = ImageHandler()
+    result = {}
 
-    particle : Particle
-    ctf : CTFModel = CTFModel()
-    for i, particle in enumerate(inputParticles):
-        # Poses
-        transform : Transform = particle.getTransform()
-        matrix = transform.getMatrix()
-        matrix = np.linalg.inv(matrix)
+    for i, filename in enumerate(sorted(inputParticles.getFiles()), start=1):
+        if filename.lower().endswith(MRC_STACK_EXTENSIONS):
+            result[filename] = os.path.abspath(filename)
+        else:
+            makePath(outputDir)
+            converted = os.path.join(outputDir, 'stack_%06d.mrcs' % i)
+            ih.convertStack(filename, converted)
+            result[filename] = os.path.abspath(converted)
 
-        rotations[i] = matrix[0:3, 0:3]
-        shifts[i] = -matrix[0:2, 3]
+    return result
 
-        # CTFs
-        ctf = particle.getCTF()
-        ctfParams[i, 2:5] = [ctf.getDefocusU(), ctf.getDefocusV(), ctf.getDefocusAngle()]
 
-        # Image location
-        images.addRow(ih.locationToXmipp(particle.getLocation()))
+def writeParticlesStar(inputParticles: SetOfParticles,
+                       starFilename: str,
+                       stacksDir: str):
+    """ Write the input particles as a RELION (>=3.1) STAR file, from which
+    recovar reads the image locations, the poses and the CTF parameters.
+    Particles are written sorted by id. """
+    samplingRate = inputParticles.getSamplingRate()
+    acquisition: Acquisition = inputParticles.getAcquisition()
+    stacks = convertStacks(inputParticles, stacksDir)
 
-    acquisition : Acquisition = inputParticles.getAcquisition()
-    ctfParams[:, 0] = inputParticles.getDimensions()[0]
-    ctfParams[:, 1] = inputParticles.getSamplingRate()
-    ctfParams[:, 5] = acquisition.getVoltage()
-    ctfParams[:, 6] = acquisition.getSphericalAberration()
-    ctfParams[:, 7] = acquisition.getAmplitudeContrast()
-    ps = ctf.getPhaseShift()
-    if ps is None:
-        print("WARNING: Phase shift not defined, setting to 0.0")
-        ctfParams[:, 8] = 0.0
-    else:
-        ctfParams[:, 8] = ctf.getPhaseShift()
+    optics = Table(columns=['rlnOpticsGroup',
+                            'rlnOpticsGroupName',
+                            'rlnVoltage',
+                            'rlnSphericalAberration',
+                            'rlnAmplitudeContrast',
+                            'rlnImagePixelSize',
+                            'rlnImageSize',
+                            'rlnImageDimensionality'])
+    optics.addRow(1,
+                  'opticsGroup1',
+                  acquisition.getVoltage(),
+                  acquisition.getSphericalAberration(),
+                  acquisition.getAmplitudeContrast(),
+                  samplingRate,
+                  inputParticles.getXDim(),
+                  2)
 
-    shifts /= inputParticles.getDimensions()[0:2]
+    columns = ['rlnImageName',
+               'rlnOpticsGroup',
+               'rlnAngleRot',
+               'rlnAngleTilt',
+               'rlnAnglePsi',
+               'rlnOriginXAngst',
+               'rlnOriginYAngst',
+               'rlnDefocusU',
+               'rlnDefocusV',
+               'rlnDefocusAngle',
+               'rlnPhaseShift']
+    # Keep the half-set assignment of the refinement, if any
+    hasRandomSubset = inputParticles.getFirstItem().hasAttribute(
+        RANDOM_SUBSET_ATTRIBUTE)
+    if hasRandomSubset:
+        columns.append('rlnRandomSubset')
+    particles = Table(columns=columns)
 
-    images.write(imagesFilename, "particles")
+    with open(starFilename, 'w') as f:
+        optics.writeStar(f, tableName='optics')
 
-    # Write poses
-    with open(poseFilename, 'wb') as f:
-        pkl.dump((rotations, shifts), f)   
+        writer = Table.Writer(f)
+        writer.writeTableName('particles')
+        writer.writeHeader(particles.getColumns())
 
-    # Write CTFs
-    with open(ctfFilename, 'wb') as f:
-        pkl.dump(ctfParams, f)
+        particle: Particle
+        for particle in inputParticles.iterItems(orderBy='id'):
+            index, filename = particle.getLocation()
+            rot, tilt, psi, shiftX, shiftY = _getRelionPose(
+                particle.getTransform(), samplingRate)
+            ctf: CTFModel = particle.getCTF()
+            values = ['%06d@%s' % (index, stacks[filename]),
+                      1,
+                      rot, tilt, psi,
+                      shiftX, shiftY,
+                      ctf.getDefocusU(),
+                      ctf.getDefocusV(),
+                      ctf.getDefocusAngle(),
+                      ctf.getPhaseShift() or 0.0]
+            if hasRandomSubset:
+                values.append(
+                    particle.getAttributeValue(RANDOM_SUBSET_ATTRIBUTE))
 
-def readEmbedding(setOfParticlesFlex: SetOfParticlesFlex, 
+            writer.writeRowValues(values)
+
+        writer.writeNewline()
+
+
+def readEmbedding(outputParticles: SetOfParticlesFlex,
                   inputParticles: SetOfParticles,
-                  embeddingsFilename: str):
-    embeddings = np.load(embeddingsFilename)
-    
+                  embeddingFilename: str):
+    """ Fill the output set with the input particles, each one with the
+    latent coordinates recovar estimated for it. The rows of the embedding
+    follow the order of writeParticlesStar. Particle ids are preserved.
+    Particles left out by recovar (NaN coordinates) are skipped. """
+    embedding = np.load(embeddingFilename)
+    if len(embedding) != len(inputParticles):
+        raise ValueError('%s has %d rows, but there are %d input particles'
+                         % (embeddingFilename, len(embedding),
+                            len(inputParticles)))
+
     particle: Particle
-    embedding: np.ndarray
-    for particle, embedding in zip(inputParticles, embeddings):
-        flexParticle = ParticleFlex('recovar')
+    for particle, coordinates in zip(inputParticles.iterItems(orderBy='id'),
+                                     embedding):
+        if not np.all(np.isfinite(coordinates)):
+            continue
+
+        flexParticle = ParticleFlex(progName=RECOVAR)
         flexParticle.copyInfo(particle)
-        flexParticle.setZFlex(embedding)
-        setOfParticlesFlex.append(flexParticle)
+        flexParticle.setObjId(particle.getObjId())
+        flexParticle.setZFlex(coordinates.tolist())
+        outputParticles.append(flexParticle)
 
-def convertZsToNumpy(protocol, zsFilename: str, numpyFilename: str, field: str):
-    PYTHON = 'python'
-    script = os.path.join(os.path.dirname(__file__), 'convert_zs.py')
 
-    program = f'{PYTHON} {script}'
-    args = []
-    args += ['-i', zsFilename]
-    args += ['-o', numpyFilename]
-    args += ['-f', field]
-    
-    Plugin.runRecovar(protocol, program, args)
+def _getRelionPose(transform: Transform, samplingRate: float) -> tuple:
+    """ Convert a Scipion projection alignment to the RELION convention:
+    rot, tilt and psi in degrees and the 2D origin offsets in angstroms. """
+    matrix = np.linalg.inv(transform.getMatrix())
+    shifts = -translation_from_matrix(matrix) * samplingRate
+    angles = -np.rad2deg(euler_from_matrix(matrix, axes='szyz'))
+
+    return angles[0], angles[1], angles[2], shifts[0], shifts[1]

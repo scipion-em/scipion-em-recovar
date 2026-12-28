@@ -33,23 +33,34 @@ import pwem
 
 from recovar.constants import *
 
-__version__ = '3.1.1'  # plugin version
+__version__ = '3.2.0'  # plugin version
 _logo = "icon.png"
 _references = ['gilles2023bayesian']
 
 
 class Plugin(pwem.Plugin):
     _url = "https://github.com/scipion-em/scipion-em-recovar"
+    _homeVar = RECOVAR_HOME
     _supportedVersions = VERSIONS # binary version
 
     @classmethod
     def _defineVariables(cls):
+        cls._defineEmVar(RECOVAR_HOME, DEFAULT_ENV_NAME)
         cls._defineVar(RECOVAR_ENV_ACTIVATION, DEFAULT_ACTIVATION_CMD)
 
     @classmethod
     def getEnviron(cls):
         """ Setup the environment variables needed to launch my program. """
         environ = pwutils.Environ(os.environ)
+        if 'PYTHONPATH' in environ:
+            # Scipion's python packages must not leak into recovar's environment
+            del environ['PYTHONPATH']
+
+        # Use the CUDA kernels built at installation. Without them recovar
+        # tries to build them on its own (see its documentation).
+        cudaLib = cls.getHome(RECOVAR_CUDA_LIB)
+        if os.path.exists(cudaLib):
+            environ.set('RECOVAR_CUDA_LIB', cudaLib)
 
         return environ
 
@@ -74,7 +85,12 @@ class Plugin(pwem.Plugin):
         condaEnvCmd += f' conda create -y -n {RECOVAR_ENV_NAME} python=3.11 && '
         condaEnvCmd += f' conda activate {RECOVAR_ENV_NAME} && '
         # Actual packages installation
-        condaEnvCmd += f' pip install git+https://github.com/scikit-fmm/scikit-fmm.git -f https://download.pytorch.org/whl/torch_stable.html torch==2.3.1+cpu "jax[cuda12]"==0.5.0 recovar=={version} && '
+        condaEnvCmd += f' pip install "recovar[gpu]=={version}" && '
+        # Recovar's fast CUDA kernels need nvcc (searched in the PATH and in
+        # CUDA_HOME). They are optional, so do not fail without it.
+        condaEnvCmd += ' (CUDA_HOME="${CUDA_HOME:-/usr/local/cuda}"'
+        condaEnvCmd += f' recovar build_custom_cuda --output {RECOVAR_CUDA_LIB} ||'
+        condaEnvCmd += ' echo "WARNING: recovar CUDA kernels were not built") && '
         condaEnvCmd += f' touch {RECOVAR_INSTALLED}'
         installationCmds = [(condaEnvCmd, RECOVAR_INSTALLED)]
 
@@ -94,9 +110,17 @@ class Plugin(pwem.Plugin):
         return cls.getVar(RECOVAR_ENV_ACTIVATION)
 
     @classmethod
-    def runRecovar(cls, protocol, program, args, cwd=None):
-        fullProgram = '%s %s && %s' % (cls.getCondaActivationCmd(),
-                                       cls.getRecovarEnvActivation(), program)
+    def runRecovar(cls, protocol, program, args, cwd=None, gpus=None,
+                   preallocate=True):
+        """ Run a program in the recovar environment. Only the given GPU ids
+        are visible to it. Unless preallocate is set, JAX allocates the GPU
+        memory as it needs it instead of reserving most of it at start. """
+        fullProgram = '%s %s && ' % (cls.getCondaActivationCmd(),
+                                     cls.getRecovarEnvActivation())
+        if gpus is not None:
+            fullProgram += 'CUDA_VISIBLE_DEVICES=%s ' % ','.join(map(str, gpus))
+        if not preallocate:
+            fullProgram += 'XLA_PYTHON_CLIENT_PREALLOCATE=false '
+        fullProgram += program
         protocol.runJob(fullProgram, args, env=cls.getEnviron(), cwd=cwd,
                         numberOfMpi=1)
-                       

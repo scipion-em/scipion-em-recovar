@@ -52,7 +52,12 @@ b) Developer's version
 Supported versions
 ------------------
 
-0.4.5
+1.0.5
+
+RECOVAR's custom CUDA kernels (its recommended, fastest configuration) are built during the installation of the
+binaries if the CUDA compiler (``nvcc``) is found in the ``PATH``, in ``CUDA_HOME`` or in ``/usr/local/cuda``.
+Otherwise RECOVAR tries to build them the first time it runs, and stops if it can not. In that case, either make
+``nvcc`` available, or set ``RECOVAR_DISABLE_CUDA=1`` in the environment to use its slower pure JAX implementation.
 
 Protocols
 ---------

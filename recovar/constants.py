@@ -30,12 +30,17 @@
 RECOVAR = 'recovar'
 
 # Supported versions
-V0_4_5 = "0.4.5"  # Released March 17, 2025
-VERSIONS = [V0_4_5]
-RECOVAR_DEFAULT_VERSION = V0_4_5
+V1_0_5 = "1.0.5"
+VERSIONS = [V1_0_5]
+RECOVAR_DEFAULT_VERSION = V1_0_5
 
+RECOVAR_HOME = "RECOVAR_HOME"
 RECOVAR_ENV_BASE_NAME = "recovar"
 RECOVAR_ENV_ACTIVATION = "RECOVAR_ENV_ACTIVATION"
+
+# Custom CUDA projection/backprojection kernels of recovar, built at
+# installation into the binaries folder when a CUDA compiler is found.
+RECOVAR_CUDA_LIB = "libcuda_backproject.so"
 
 DEFAULT_ENV_NAME = f"{RECOVAR}-{RECOVAR_DEFAULT_VERSION}"
 DEFAULT_ACTIVATION_CMD = 'conda activate ' + DEFAULT_ENV_NAME
