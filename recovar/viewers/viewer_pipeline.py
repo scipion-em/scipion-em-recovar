@@ -71,7 +71,7 @@ class RecovarViewerPipeline(ProtocolViewer):
     def _writeChimeraScript(self) -> str:
         scriptFile = self.protocol._getExtraPath('fusion_chimera.cxc')
         consensusVolumeFilename = os.path.abspath(self._getConsensusVolumeFilename())
-        n = self.protocol.zComponents.get()
+        n = max(self.protocol._getZDims())
         
         with open(scriptFile, 'w') as f:
             for i in range(n):

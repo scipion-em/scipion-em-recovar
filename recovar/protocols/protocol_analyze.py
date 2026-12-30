@@ -26,52 +26,49 @@
 # *
 # **************************************************************************
 
-import os
-
 from pyworkflow.constants import BETA
-from pyworkflow.protocol.constants import LEVEL_ADVANCED
 import pyworkflow.protocol.params as params
 from pyworkflow.utils import Message
 
-from pwem.protocols import EMProtocol
 from pwem.objects import SetOfVolumes, Volume
 
-from recovar import Plugin
-from recovar.protocols import RecovarPipeline
+from .protocol_base import RecovarProtocolBase
+from .protocol_pipeline import RecovarPipeline
 
-class RecovarAnalyze(EMProtocol):
+OUTPUT_VOLUMES = 'volumes'
+
+
+class RecovarAnalyze(RecovarProtocolBase):
+    """ Samples the latent space of a recovar pipeline with k-means and
+    reconstructs a volume at each of the cluster centers (recovar analyze). """
     _label = 'analyze'
     _devStatus = BETA
-    
+    _possibleOutputs = {OUTPUT_VOLUMES: SetOfVolumes}
+
     def _defineParams(self, form: params.Form):
         form.addSection(label=Message.LABEL_INPUT)
 
-        form.addHidden(params.USE_GPU, params.BooleanParam, default=True,
-                           expertLevel=LEVEL_ADVANCED,
-                           label="Use GPU?",
-                           help="Set to True if you want to use GPU implementation."
-                           )
-        
-        form.addHidden(params.GPU_LIST, params.StringParam, default='0',
-                       expertLevel=LEVEL_ADVANCED,
-                       label="Choose GPU IDs",
-                       help="GPU may have several cores. Set it to zero"
-                            " if you do not know what we are talking about."
-                            " First core index is 0, second 1 and so on."
-                            " Recovar can use multiple GPUs - in that case"
-                            " set to i.e. *0 1 2*."
-                            )
-
         form.addParam('pipelineProtocol', params.PointerParam,
-                      pointerClass = RecovarPipeline,
-                      important = True,
-                      label = 'Pipeline protocol',
-                      allowsNull = False,
-                      help = ''
+                      pointerClass=RecovarPipeline,
+                      important=True,
+                      label='Pipeline protocol',
+                      allowsNull=False,
+                      help='Finished recovar pipeline to analyze.'
                       )
-        
-        form.addParam('numberOfClusters', params.IntParam, default=40, 
-                      label='Number of clusters')
+
+        form.addParam('zDim', params.IntParam, default=10,
+                      label='Latent dimension',
+                      help='One of the latent dimensions computed by the '
+                           'pipeline protocol.'
+                      )
+
+        form.addParam('numberOfClusters', params.IntParam, default=20,
+                      label='Number of clusters',
+                      help='Number of k-means clusters used to sample the '
+                           'latent space.'
+                      )
+
+        self._defineGpuParams(form)
 
     # --------------------------- STEPS functions ------------------------------
 
@@ -80,54 +77,53 @@ class RecovarAnalyze(EMProtocol):
         self._insertFunctionStep(self.createOutputStep)
 
     def runRecovarStep(self):
-        pipeline = self._getPipelineProtocol()
-
-        program = 'recovar'
-
-        args = []
-        args.append('analyze')
-        args.append(pipeline._getOutputDir())
+        args = ['analyze', self._getPipelineProtocol()._getOutputDir()]
         args += ['-o', self._getOutputDirectory()]
-        args += ['--zdim', pipeline.zComponents.get()]
+        args += ['--zdim', self.zDim.get()]
         args += ['--n-clusters', self.numberOfClusters.get()]
 
-        os.environ["CUDA_VISIBLE_DEVICES"] = "0"
-        Plugin.runRecovar(self, program, args)
-        
+        self._runRecovar(args)
+
     def createOutputStep(self):
-        n = self.numberOfClusters.get()
-        
         outputVolumes = SetOfVolumes.create(self._getPath())
         outputVolumes.setSamplingRate(
-            self._getPipelineProtocol().inputParticles.get().getSamplingRate()
+            self._getVolumeSamplingRate(self._getOutputVolumeFile(0))
         )
-        
-        for i in range(n):
+
+        for i in range(self.numberOfClusters.get()):
             vol = Volume(location=self._getOutputVolumeFile(i))
+            vol.setHalfMaps([self._getOutputHalfMapFile(i, 1),
+                             self._getOutputHalfMapFile(i, 2)])
             outputVolumes.append(vol)
-        
-        self._defineOutputs(volumes=outputVolumes)
+
+        self._defineOutputs(**{OUTPUT_VOLUMES: outputVolumes})
+        self._defineSourceRelation(self.pipelineProtocol, outputVolumes)
 
     # --------------------------- INFO functions ---------------------------------
     def _validate(self):
         errors = []
-        
+
         pipeline = self._getPipelineProtocol()
         if not pipeline.isFinished():
             errors.append('The selected pipeline protocol must be finished.')
-            
+        if self.zDim.get() not in pipeline._getZDims():
+            errors.append('The latent dimension must be one of those '
+                          'computed by the pipeline protocol: '
+                          + pipeline.zDims.get())
+
         return errors
-        
+
     # --------------------------- UTILS functions --------------------------------
     def _getPipelineProtocol(self) -> RecovarPipeline:
         return self.pipelineProtocol.get()
 
     def _getOutputDirectory(self, *paths) -> str:
         return self._getExtraPath('analysis', *paths)
-    
+
     def _getOutputVolumeFile(self, index: int) -> str:
+        return self._getOutputDirectory('kmeans', 'center%03d.mrc' % index)
+
+    def _getOutputHalfMapFile(self, index: int, half: int) -> str:
         return self._getOutputDirectory(
-            'kmeans_center_volumes', 
-            'all_volumes', 
-            'vol%04d.mrc' % index
+            'kmeans', 'center%03d_half%d_unfil.mrc' % (index, half)
         )

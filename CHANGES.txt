@@ -1,3 +1,9 @@
+3.2.0:
+  - Support recovar 1.0.5 (drops 0.4.5): new command line, particles converted to a RELION star file,
+    embeddings read from the per-zdim directories
+  - Pipeline: optional solvent mask, several latent dimensions, downsampling, contrast correction and memory options
+  - Pipeline: one set of particles per latent dimension, keeping the ids of the input particles, plus the mean volume
+  - Use the GPU chosen in the form
 3.1.1:
   - Fix problems with licensing
 3.1.0:

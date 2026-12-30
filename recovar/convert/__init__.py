@@ -26,4 +26,4 @@
 # *
 # **************************************************************************
 
-from .convert import writeMetadata, readEmbedding, convertZsToNumpy
+from .convert import writeParticlesStar, readEmbedding
